@@ -211,3 +211,70 @@ func TestMCPRequestAuthentication(t *testing.T) {
 		}
 	})
 }
+
+// Integral JSON number spellings such as 3.0 and 1e0 satisfy the advertised
+// integer schema and must decode into the Go int retention_days field.
+func TestMCPIntegerRetentionNotation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	database, err := db.New(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { database.Close() })
+	if err := db.EnsureMigrations(ctx, database.Conn()); err != nil {
+		t.Fatal(err)
+	}
+	key := []byte("test-only-secret-with-at-least-32-bytes")
+	cfg := config.Config{StorageDir: t.TempDir(), JWTSigningKey: key, MaxUploadSizeBytes: 1024,
+		DefaultPublicTTL: time.Hour, MaxPublicTTL: 7 * 24 * time.Hour}
+	s := &Server{cfg: cfg, db: database, jwtSecret: key, storageDir: cfg.StorageDir}
+	h := httptest.NewServer(s.mcpHandler())
+	t.Cleanup(h.Close)
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).
+		Connect(ctx, &mcp.StreamableClientTransport{Endpoint: h.URL, HTTPClient: h.Client()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	for _, tc := range []struct {
+		literal string
+		days    int
+	}{{"3.0", 3}, {"1e0", 1}} {
+		t.Run(tc.literal, func(t *testing.T) {
+			// RawMessage keeps the exact wire spelling of the number.
+			args := json.RawMessage(`{"filename":"n.txt","content":"x","retention_days":` + tc.literal + `}`)
+			before := time.Now().UTC()
+			result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "push", Arguments: args})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.IsError {
+				// Content holds interface pointers; marshal to JSON so the
+				// failure shows the tool's error text, not addresses.
+				detail, merr := json.Marshal(result.Content)
+				if merr != nil {
+					t.Fatalf("tool failed (content not marshalable: %v)", merr)
+				}
+				t.Fatalf("tool failed: %s", detail)
+			}
+			raw, err := json.Marshal(result.StructuredContent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out pushResult
+			if err := json.Unmarshal(raw, &out); err != nil || out.ID == 0 {
+				t.Fatalf("bad structured result %s: %v", raw, err)
+			}
+			rec, err := database.GetFileByID(ctx, out.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := before.Add(time.Duration(tc.days) * 24 * time.Hour)
+			if d := rec.ExpiresAt.Sub(want); d < -time.Second || d > time.Minute {
+				t.Fatalf("stored expiry %s; want ~%s", rec.ExpiresAt, want)
+			}
+		})
+	}
+}
