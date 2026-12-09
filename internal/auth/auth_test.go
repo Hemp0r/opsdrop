@@ -21,6 +21,25 @@ func TestParseTokenAcceptsCanonicalToken(t *testing.T) {
 	}
 }
 
+// Token revocation hashes the exact token string, so base64's customary
+// CR/LF tolerance must not produce aliases for any JWT segment.
+func TestParseTokenRejectsLineBreakAliases(t *testing.T) {
+	secret := []byte("test-only-secret-with-at-least-32-bytes")
+	token, err := GenerateToken(42, "test-user", secret, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for segment := range 3 {
+		for _, newline := range []string{"\r", "\n", "\r\n"} {
+			parts := strings.Split(token, ".")
+			parts[segment] = parts[segment][:2] + newline + parts[segment][2:]
+			if _, err := ParseToken(strings.Join(parts, "."), secret); err == nil {
+				t.Errorf("accepted line-break alias in segment %d: %q", segment, newline)
+			}
+		}
+	}
+}
+
 func TestParseTokenRejectsNonCanonicalSignature(t *testing.T) {
 	secret := []byte("test-only-secret-with-at-least-32-bytes")
 	token, err := GenerateToken(42, "test-user", secret, time.Hour)
